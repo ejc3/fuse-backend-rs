@@ -873,11 +873,13 @@ impl<S: BitmapSlice + Send + Sync> FileSystem for PassthroughFs<S> {
         fsops::fstatvfs(file.as_raw_fd())
     }
 
-    fn lookup(&self, _ctx: &Context, parent: Inode, name: &CStr) -> io::Result<Entry> {
+    fn lookup(&self, ctx: &Context, parent: Inode, name: &CStr) -> io::Result<Entry> {
         // Don't use is_safe_path_component(), allow "." and ".." for NFS export support
         if name.to_bytes_with_nul().contains(&SLASH_ASCII) {
             return Err(einval());
         }
+        // Switch to caller's credentials for directory search permission check
+        let _creds = set_checking_creds(ctx)?;
         self.do_lookup(parent, name)
     }
 
@@ -897,7 +899,7 @@ impl<S: BitmapSlice + Send + Sync> FileSystem for PassthroughFs<S> {
 
     fn opendir(
         &self,
-        _ctx: &Context,
+        ctx: &Context,
         inode: Inode,
         flags: u32,
     ) -> io::Result<(Option<Handle>, OpenOptions)> {
@@ -905,6 +907,8 @@ impl<S: BitmapSlice + Send + Sync> FileSystem for PassthroughFs<S> {
             info!("fuse: opendir is not supported.");
             Err(enosys())
         } else {
+            // Switch to caller's credentials for permission check
+            let _creds = set_checking_creds(ctx)?;
             self.do_open(inode, flags | (libc::O_DIRECTORY as u32), 0)
                 .map(|(a, b, _)| (a, b))
         }
@@ -961,8 +965,10 @@ impl<S: BitmapSlice + Send + Sync> FileSystem for PassthroughFs<S> {
         self.do_lookup(parent, name)
     }
 
-    fn rmdir(&self, _ctx: &Context, parent: Inode, name: &CStr) -> io::Result<()> {
+    fn rmdir(&self, ctx: &Context, parent: Inode, name: &CStr) -> io::Result<()> {
         self.validate_path_component(name)?;
+        // Switch to caller's credentials for permission check
+        let _creds = set_checking_creds(ctx)?;
         self.do_unlink(parent, name, libc::AT_REMOVEDIR)
     }
 
@@ -1037,7 +1043,7 @@ impl<S: BitmapSlice + Send + Sync> FileSystem for PassthroughFs<S> {
 
     fn open(
         &self,
-        _ctx: &Context,
+        ctx: &Context,
         inode: Inode,
         flags: u32,
         fuse_flags: u32,
@@ -1046,6 +1052,8 @@ impl<S: BitmapSlice + Send + Sync> FileSystem for PassthroughFs<S> {
             info!("fuse: open is not supported.");
             Err(enosys())
         } else {
+            // Switch to caller's credentials for permission check
+            let _creds = set_checking_creds(ctx)?;
             self.do_open(inode, flags, fuse_flags)
         }
     }
@@ -1160,8 +1168,10 @@ impl<S: BitmapSlice + Send + Sync> FileSystem for PassthroughFs<S> {
         Ok(self.finish_create(entry, file, args.flags & !(libc::O_TMPFILE as u32)))
     }
 
-    fn unlink(&self, _ctx: &Context, parent: Inode, name: &CStr) -> io::Result<()> {
+    fn unlink(&self, ctx: &Context, parent: Inode, name: &CStr) -> io::Result<()> {
         self.validate_path_component(name)?;
+        // Switch to caller's credentials for permission check
+        let _creds = set_checking_creds(ctx)?;
         self.do_unlink(parent, name, 0)
     }
 
@@ -1220,7 +1230,7 @@ impl<S: BitmapSlice + Send + Sync> FileSystem for PassthroughFs<S> {
 
     fn write(
         &self,
-        _ctx: &Context,
+        ctx: &Context,
         inode: Inode,
         handle: Handle,
         r: &mut dyn ZeroCopyReader,
@@ -1231,6 +1241,23 @@ impl<S: BitmapSlice + Send + Sync> FileSystem for PassthroughFs<S> {
         flags: u32,
         fuse_flags: u32,
     ) -> io::Result<usize> {
+        debug!(
+            "write: inode={} handle={} size={} uid={} gid={}",
+            inode, handle, size, ctx.uid, ctx.gid
+        );
+        // Switch to caller's credentials for the write operation.
+        // This is needed for proper SUID/SGID bit handling when a non-owner writes.
+        let _creds = match set_checking_creds(ctx) {
+            Ok(c) => {
+                debug!("write: set_creds succeeded");
+                c
+            }
+            Err(e) => {
+                debug!("write: set_creds FAILED: {:?}", e);
+                return Err(e);
+            }
+        };
+
         let data = self.get_data(handle, inode, libc::O_RDWR)?;
         self.do_write(&data, r, size, offset, flags, fuse_flags, false)
     }
@@ -1265,12 +1292,14 @@ impl<S: BitmapSlice + Send + Sync> FileSystem for PassthroughFs<S> {
 
     fn setattr(
         &self,
-        _ctx: &Context,
+        ctx: &Context,
         inode: Inode,
         attr: stat64,
         handle: Option<Handle>,
         valid: SetattrValid,
     ) -> io::Result<(stat64, Duration)> {
+        let no_open_val = self.no_open.load(Ordering::Relaxed);
+        debug!(target: "passthrough", "setattr inode={} handle={:?} valid={:?} no_open={}", inode, handle, valid, no_open_val);
         let inode_data = self.inode_map.get(inode)?;
 
         enum Data {
@@ -1316,6 +1345,30 @@ impl<S: BitmapSlice + Send + Sync> FileSystem for PassthroughFs<S> {
         }
 
         if valid.contains(SetattrValid::MODE) {
+            // Get current mode to detect SUID/SGID clearing
+            let current_mode = fsops::stat_fd(&file, None)?.st_mode;
+
+            // Check if this is SUID/SGID clearing by the kernel (happens on write by non-owner)
+            // The kernel sends SETATTR with the new mode = old mode with S_ISUID/S_ISGID cleared.
+            // In this case, we should NOT switch credentials because:
+            // 1. The operation is kernel-initiated, not user-initiated
+            // 2. The writing user doesn't have permission to chmod (they're not the owner)
+            // 3. The SUID/SGID clearing must succeed for POSIX compliance
+            let old_special_bits = current_mode & (libc::S_ISUID | libc::S_ISGID);
+            let new_special_bits = attr.st_mode & (libc::S_ISUID | libc::S_ISGID);
+            let is_suid_sgid_clearing = old_special_bits != 0
+                && new_special_bits == 0
+                && (current_mode & 0o777) == (attr.st_mode & 0o777);
+
+            let _creds = if is_suid_sgid_clearing {
+                // Kernel clearing SUID/SGID - do as root
+                None
+            } else {
+                // User-initiated chmod - switch to caller's credentials for permission check
+                // (only file owner or root can chmod)
+                Some(set_checking_creds(ctx)?)
+            };
+
             // Safe because this doesn't modify any memory and we check the return value.
             let res = unsafe {
                 match data {
@@ -1352,6 +1405,10 @@ impl<S: BitmapSlice + Send + Sync> FileSystem for PassthroughFs<S> {
                 u32::MAX
             };
 
+            // Switch to caller's credentials for permission check
+            // (only root can change owner, owner can change group)
+            let _creds = set_checking_creds(ctx)?;
+
             fsops::fchown_by_fd(file.as_raw_fd(), uid, gid)?;
         }
 
@@ -1367,10 +1424,17 @@ impl<S: BitmapSlice + Send + Sync> FileSystem for PassthroughFs<S> {
 
             // Safe because this doesn't modify any memory and we check the return value.
             let res = match data {
-                Data::Handle(ref h) => unsafe {
-                    libc::ftruncate(h.borrow_fd().as_raw_fd(), attr.st_size)
-                },
+                Data::Handle(ref h) => {
+                    // ftruncate on an already-opened fd doesn't re-check file permissions.
+                    // The permission was validated when the fd was opened, so we don't
+                    // switch credentials here - ftruncate should succeed if the fd has
+                    // write access, regardless of current file mode.
+                    unsafe { libc::ftruncate(h.borrow_fd().as_raw_fd(), attr.st_size) }
+                }
                 _ => {
+                    // No file handle - need to open the file, which requires permission check.
+                    // Switch to caller's credentials for this case.
+                    let _creds = set_checking_creds(ctx)?;
                     // There is no `ftruncateat` so we need to get a new fd and truncate it.
                     let f = self.open_inode(inode, libc::O_NONBLOCK | libc::O_RDWR)?;
                     unsafe { libc::ftruncate(f.as_raw_fd(), attr.st_size) }
@@ -1407,6 +1471,10 @@ impl<S: BitmapSlice + Send + Sync> FileSystem for PassthroughFs<S> {
                 tvs[1].tv_nsec = attr.st_mtime_nsec;
             }
 
+            // Switch to caller's credentials for permission check
+            // (utimensat requires write permission or ownership)
+            let _creds = set_checking_creds(ctx)?;
+
             // Safe because this doesn't modify any memory and we check the return value.
             let res = match data {
                 Data::Handle(ref h) => unsafe {
@@ -1433,7 +1501,7 @@ impl<S: BitmapSlice + Send + Sync> FileSystem for PassthroughFs<S> {
 
     fn rename(
         &self,
-        _ctx: &Context,
+        ctx: &Context,
         olddir: Inode,
         oldname: &CStr,
         newdir: Inode,
@@ -1447,6 +1515,9 @@ impl<S: BitmapSlice + Send + Sync> FileSystem for PassthroughFs<S> {
         let new_inode = self.inode_map.get(newdir)?;
         let old_file = old_inode.get_file()?;
         let new_file = new_inode.get_file()?;
+
+        // Switch to caller's credentials for permission check
+        let _creds = set_checking_creds(ctx)?;
 
         fsops::renameat2(
             old_file.as_raw_fd(),
@@ -1505,6 +1576,12 @@ impl<S: BitmapSlice + Send + Sync> FileSystem for PassthroughFs<S> {
         let new_inode = self.inode_map.get(newparent)?;
         let file = data.get_file()?;
         let new_file = new_inode.get_file()?;
+
+        // NOTE: We do NOT call set_creds() here because:
+        // 1. linkat with AT_EMPTY_PATH requires CAP_DAC_READ_SEARCH capability
+        // 2. set_creds() drops to non-root uid which loses CAP_DAC_READ_SEARCH
+        // 3. Permission checks should be done by the kernel via default_permissions
+        //    mount option before the LINK request reaches the FUSE server
 
         fsops::linkat_by_fd(
             file.as_raw_fd(),
@@ -2947,6 +3024,123 @@ mod tests {
         fs.no_opendir.store(true, Ordering::Relaxed);
 
         assert!(fs.fsyncdir(&ctx, ROOT_ID, false, 0).is_ok());
+    }
+
+    fn can_setid() -> bool {
+        use caps::{CapSet, Capability};
+        caps::has_cap(None, CapSet::Effective, Capability::CAP_SETUID).unwrap_or(false)
+            && caps::has_cap(None, CapSet::Effective, Capability::CAP_SETGID).unwrap_or(false)
+    }
+
+    /// A file system on a root directory everyone may search, with inodes held by descriptors:
+    /// opening a file handle needs CAP_DAC_READ_SEARCH, which a caller other than root lacks.
+    fn prepare_fs_for_other_callers() -> (PassthroughFs, TempDir) {
+        use std::os::unix::fs::PermissionsExt;
+        let source = TempDir::new().expect("Cannot create temporary directory.");
+        std::fs::set_permissions(source.as_path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let fs_cfg = Config {
+            do_import: true,
+            inode_file_handles: false,
+            root_dir: source.as_path().to_str().unwrap().to_string(),
+            ..Default::default()
+        };
+        let fs = PassthroughFs::<()>::new(fs_cfg).unwrap();
+        fs.import().unwrap();
+        (fs, source)
+    }
+
+    #[test]
+    fn test_permission_checked_requests_run_as_the_caller() {
+        use std::os::unix::fs::PermissionsExt;
+        if !can_setid() {
+            eprintln!("skipping test_permission_checked_requests_run_as_the_caller: needs CAP_SETUID and CAP_SETGID");
+            return;
+        }
+        let (fs, source) = prepare_fs_for_other_callers();
+        let root = Context::default();
+        // The transport forwarded the caller's groups (none), so the file system repeats the
+        // permission checks as the caller.
+        let other = Context {
+            uid: 65534,
+            gid: 65534,
+            pid: 1,
+            supplementary_groups: Some(Vec::new()),
+            ..Default::default()
+        };
+        let path = source.as_path().join("file");
+        std::fs::write(&path, b"data").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let name = CString::new("file").unwrap();
+        let file = fs.lookup(&other, ROOT_ID, &name).unwrap();
+        let errno = |r: io::Result<(stat64, Duration)>| r.unwrap_err().raw_os_error();
+
+        // The root directory and the file are root's: the caller may not remove the file,
+        // change its mode or truncate it without a handle.
+        assert_eq!(
+            fs.unlink(&other, ROOT_ID, &name)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EACCES)
+        );
+        let mut attr: stat64 = unsafe { mem::zeroed() };
+        attr.st_mode = libc::S_IFREG | 0o600;
+        assert_eq!(
+            errno(fs.setattr(&other, file.inode, attr, None, SetattrValid::MODE)),
+            Some(libc::EPERM)
+        );
+        attr.st_size = 1;
+        assert_eq!(
+            errno(fs.setattr(&other, file.inode, attr, None, SetattrValid::SIZE)),
+            Some(libc::EACCES)
+        );
+
+        // Through a handle the truncate is not checked again: the open was.
+        let (handle, _, _) = fs.open(&root, file.inode, libc::O_RDWR as u32, 0).unwrap();
+        fs.setattr(&other, file.inode, attr, handle, SetattrValid::SIZE)
+            .unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 1);
+
+        // The kernel clearing the setuid bit after another user's write is not a chmod by
+        // that user, and succeeds.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o4755)).unwrap();
+        attr.st_mode = libc::S_IFREG | 0o755;
+        fs.setattr(&other, file.inode, attr, None, SetattrValid::MODE)
+            .unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+            0o755
+        );
+
+        fs.unlink(&root, ROOT_ID, &name).unwrap();
+    }
+
+    /// A plain FUSE request names no supplementary groups. The kernel has already allowed a
+    /// member of the directory's group in, so the file system does not repeat the check with
+    /// the uid and primary gid alone, which would refuse it.
+    #[test]
+    fn test_permission_checks_need_the_callers_groups() {
+        use std::os::unix::fs::PermissionsExt;
+        if !can_setid() {
+            eprintln!("skipping test_permission_checks_need_the_callers_groups: needs CAP_SETUID and CAP_SETGID");
+            return;
+        }
+        let (fs, source) = prepare_fs_for_other_callers();
+        let dir = source.as_path().join("group-dir");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("file"), b"data").unwrap();
+        std::os::unix::fs::chown(&dir, Some(0), Some(12345)).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o2770)).unwrap();
+        let member = Context {
+            uid: 65534,
+            gid: 65534,
+            pid: 1,
+            ..Default::default()
+        };
+        let dir = fs
+            .lookup(&member, ROOT_ID, &CString::new("group-dir").unwrap())
+            .unwrap();
+        fs.lookup(&member, dir.inode, &CString::new("file").unwrap())
+            .unwrap();
     }
 
     // -- sidecar cookie cache tests --

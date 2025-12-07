@@ -79,8 +79,8 @@ mod util;
 // callback `set_backing_files()` takes), so it re-exports at full visibility.
 pub use self::os::BackingFiles;
 pub(crate) use self::os::{
-    dir, drop_cap_fsetid, file_handle, fsops, mount_fd, os_compat, set_creds, statx,
-    KernelPassthrough, ScopedSuppGroups,
+    dir, drop_cap_fsetid, file_handle, fsops, mount_fd, os_compat, set_checking_creds, set_creds,
+    statx, KernelPassthrough, ScopedSuppGroups,
 };
 
 type Inode = u64;
