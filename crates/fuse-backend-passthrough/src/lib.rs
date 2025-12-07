@@ -2391,6 +2391,49 @@ mod tests {
         assert_eq!(current_groups(), old_groups);
     }
 
+    /// The ids in the `field` line ("Uid:" or "Gid:") of this thread's status: real,
+    /// effective, saved set and filesystem.
+    #[cfg(target_os = "linux")]
+    fn thread_ids(field: &str) -> Vec<u32> {
+        std::fs::read_to_string("/proc/thread-self/status")
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix(field))
+            .unwrap()
+            .split_whitespace()
+            .map(|id| id.parse().unwrap())
+            .collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn can_setid() -> bool {
+        caps::has_cap(None, CapSet::Effective, Capability::CAP_SETUID).unwrap_or(false)
+            && caps::has_cap(None, CapSet::Effective, Capability::CAP_SETGID).unwrap_or(false)
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_set_creds_switches_only_the_filesystem_ids() {
+        if !can_setid() {
+            eprintln!("skipping test_set_creds_switches_only_the_filesystem_ids: needs CAP_SETUID and CAP_SETGID");
+            return;
+        }
+        // On a thread of its own, so a failed assertion cannot leave the test thread switched.
+        std::thread::spawn(|| {
+            let before = (thread_ids("Uid:"), thread_ids("Gid:"));
+            let creds = set_creds(65534, 65533).unwrap();
+            assert!(creds.is_some());
+            let (uid, gid) = (thread_ids("Uid:"), thread_ids("Gid:"));
+            assert_eq!(uid[..3], before.0[..3], "real, effective and saved uids");
+            assert_eq!(gid[..3], before.1[..3], "real, effective and saved gids");
+            assert_eq!((uid[3], gid[3]), (65534, 65533), "filesystem ids");
+            drop(creds);
+            assert_eq!((thread_ids("Uid:"), thread_ids("Gid:")), before);
+        })
+        .join()
+        .unwrap();
+    }
+
     #[test]
     #[cfg(target_os = "linux")]
     fn test_vfs_remaps_supp_gid_for_mkdir() {
