@@ -7,6 +7,7 @@
 
 use std::io;
 
+use fuse_backend_core::api::filesystem::Context;
 use log::{debug, error};
 
 /// RAII guard for temporarily switching filesystem uid/gid credentials.
@@ -108,6 +109,22 @@ pub(crate) fn set_creds(uid: libc::uid_t, gid: libc::gid_t) -> io::Result<Option
     ScopedCreds::new(uid, gid)
 }
 
+/// Switch to the caller in `ctx` for a request whose permission check the file system
+/// repeats on the backing file, when the transport forwarded the caller's supplementary
+/// groups (`ctx.supplementary_groups` is `Some`, an empty list included).
+///
+/// A plain FUSE request carries only the uid and the primary gid, so a check made with
+/// those alone refuses what the caller's supplementary groups allow, for example a lookup
+/// in a directory only a group member may search, which the kernel already permitted with
+/// `default_permissions`. Without the groups the request runs with the server's own
+/// credentials, as it did before this check was added.
+pub(crate) fn set_checking_creds(ctx: &Context) -> io::Result<Option<ScopedCreds>> {
+    if ctx.supplementary_groups.is_none() {
+        return Ok(None);
+    }
+    set_creds(ctx.uid, ctx.gid)
+}
+
 /// RAII guard that temporarily adds a supplementary group to the current
 /// thread's group list.
 ///
@@ -184,9 +201,11 @@ impl Drop for CapFsetid {
 }
 
 pub(crate) fn drop_cap_fsetid() -> io::Result<Option<CapFsetid>> {
-    if !caps::has_cap(None, caps::CapSet::Effective, caps::Capability::CAP_FSETID)
-        .map_err(|_e| io::Error::new(io::ErrorKind::PermissionDenied, "no CAP_FSETID capability"))?
-    {
+    // Use unwrap_or(false) instead of propagating error - if we can't check
+    // capabilities, assume we don't have them and continue without error
+    let has_cap =
+        caps::has_cap(None, caps::CapSet::Effective, caps::Capability::CAP_FSETID).unwrap_or(false);
+    if !has_cap {
         return Ok(None);
     }
     caps::drop(None, caps::CapSet::Effective, caps::Capability::CAP_FSETID).map_err(|_e| {

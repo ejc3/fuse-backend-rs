@@ -11,6 +11,8 @@
 
 use std::io;
 
+use fuse_backend_core::api::filesystem::Context;
+
 /// Adopt `(uid, gid)` for the duration of the caller's scope.
 ///
 /// On Linux this temporarily switches the thread's fsuid/fsgid (and drops
@@ -26,6 +28,12 @@ pub(crate) fn set_creds(
 
     // Safe because neither call can fail and they do not modify any memory.
     Ok(unsafe { (libc::geteuid(), libc::getegid()) })
+}
+
+/// The caller in `ctx` for a request whose permission check the file system repeats: as
+/// `set_creds()`, a no-op on macOS.
+pub(crate) fn set_checking_creds(ctx: &Context) -> io::Result<(libc::uid_t, libc::gid_t)> {
+    set_creds(ctx.uid, ctx.gid)
 }
 
 /// Guard replacing the thread's supplementary group list for the duration of
