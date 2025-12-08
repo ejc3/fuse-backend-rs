@@ -33,7 +33,7 @@ pub use self::linux::kernel_passthrough::BackingFiles;
 pub(crate) use self::linux::kernel_passthrough::KernelPassthrough;
 #[cfg(target_os = "linux")]
 pub(crate) use self::linux::{
-    credentials::{drop_cap_fsetid, set_checking_creds, set_creds, ScopedSuppGroups},
+    credentials::{drop_cap_fsetid, set_checking_creds, set_creds_from_context, ScopedSuppGroups},
     dir, file_handle, fsops, mount_fd, statx,
 };
 
@@ -47,6 +47,6 @@ pub use self::macos::kernel_passthrough::BackingFiles;
 pub(crate) use self::macos::kernel_passthrough::KernelPassthrough;
 #[cfg(target_os = "macos")]
 pub(crate) use self::macos::{
-    credentials::{drop_cap_fsetid, set_checking_creds, set_creds, ScopedSuppGroups},
+    credentials::{drop_cap_fsetid, set_checking_creds, set_creds_from_context, ScopedSuppGroups},
     dir, file_handle, fsops, mount_fd, statx,
 };

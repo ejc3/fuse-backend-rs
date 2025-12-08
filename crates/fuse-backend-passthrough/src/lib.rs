@@ -79,8 +79,8 @@ mod util;
 // callback `set_backing_files()` takes), so it re-exports at full visibility.
 pub use self::os::BackingFiles;
 pub(crate) use self::os::{
-    dir, drop_cap_fsetid, file_handle, fsops, mount_fd, os_compat, set_checking_creds, set_creds,
-    statx, KernelPassthrough, ScopedSuppGroups,
+    dir, drop_cap_fsetid, file_handle, fsops, mount_fd, os_compat, set_checking_creds,
+    set_creds_from_context, statx, KernelPassthrough, ScopedSuppGroups,
 };
 
 type Inode = u64;
@@ -2421,7 +2421,12 @@ mod tests {
         // On a thread of its own, so a failed assertion cannot leave the test thread switched.
         std::thread::spawn(|| {
             let before = (thread_ids("Uid:"), thread_ids("Gid:"));
-            let creds = set_creds(65534, 65533).unwrap();
+            let ctx = Context {
+                uid: 65534,
+                gid: 65533,
+                ..Default::default()
+            };
+            let creds = set_creds_from_context(&ctx).unwrap();
             assert!(creds.is_some());
             let (uid, gid) = (thread_ids("Uid:"), thread_ids("Gid:"));
             assert_eq!(uid[..3], before.0[..3], "real, effective and saved uids");

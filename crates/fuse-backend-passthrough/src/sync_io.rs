@@ -947,7 +947,7 @@ impl<S: BitmapSlice + Send + Sync> FileSystem for PassthroughFs<S> {
         let res = {
             let _groups = ScopedSuppGroups::new(ctx.supp_gid)?;
             // Switch to caller's credentials so the directory is owned by them
-            let _creds = set_creds(ctx.uid, ctx.gid)?;
+            let _creds = set_creds_from_context(ctx)?;
 
             // Safe because this doesn't modify any memory and we check the return value.
             unsafe {
@@ -1089,7 +1089,7 @@ impl<S: BitmapSlice + Send + Sync> FileSystem for PassthroughFs<S> {
 
         let new_file = {
             let _groups = ScopedSuppGroups::new(ctx.supp_gid)?;
-            let _creds = set_creds(ctx.uid, ctx.gid)?;
+            let _creds = set_creds_from_context(ctx)?;
 
             let flags = self.host_open_flags(args.flags as i32);
             let mode = args.mode & !(args.umask & 0o777);
@@ -1127,7 +1127,7 @@ impl<S: BitmapSlice + Send + Sync> FileSystem for PassthroughFs<S> {
                     None
                 };
 
-                let _creds = set_creds(ctx.uid, ctx.gid)?;
+                let _creds = set_creds_from_context(ctx)?;
                 self.open_inode(entry.inode, args.flags as i32)?
             }
         };
@@ -1147,7 +1147,7 @@ impl<S: BitmapSlice + Send + Sync> FileSystem for PassthroughFs<S> {
 
         let file = {
             let _groups = ScopedSuppGroups::new(ctx.supp_gid)?;
-            let _creds = set_creds(ctx.uid, ctx.gid)?;
+            let _creds = set_creds_from_context(ctx)?;
 
             let flags = self.host_open_flags(args.flags as i32)
                 & !(libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW)
@@ -1544,7 +1544,7 @@ impl<S: BitmapSlice + Send + Sync> FileSystem for PassthroughFs<S> {
 
         let res = {
             let _groups = ScopedSuppGroups::new(ctx.supp_gid)?;
-            let _creds = set_creds(ctx.uid, ctx.gid)?;
+            let _creds = set_creds_from_context(ctx)?;
 
             // Safe because this doesn't modify any memory and we check the return value.
             unsafe {
@@ -1610,7 +1610,7 @@ impl<S: BitmapSlice + Send + Sync> FileSystem for PassthroughFs<S> {
         let res = {
             let _groups = ScopedSuppGroups::new(ctx.supp_gid)?;
             // Switch to caller's credentials so the symlink is owned by them
-            let _creds = set_creds(ctx.uid, ctx.gid)?;
+            let _creds = set_creds_from_context(ctx)?;
 
             // Safe because this doesn't modify any memory and we check the return value.
             unsafe { libc::symlinkat(linkname.as_ptr(), file.as_raw_fd(), name.as_ptr()) }
@@ -3047,6 +3047,68 @@ mod tests {
         let fs = PassthroughFs::<()>::new(fs_cfg).unwrap();
         fs.import().unwrap();
         (fs, source)
+    }
+
+    #[test]
+    fn test_forwarded_supplementary_groups_grant_access() {
+        use std::os::unix::fs::PermissionsExt;
+        fn current_groups() -> Vec<libc::gid_t> {
+            let mut groups = vec![0; 256];
+            let n = unsafe { libc::getgroups(groups.len() as libc::c_int, groups.as_mut_ptr()) };
+            assert!(n >= 0);
+            groups.truncate(n as usize);
+            groups
+        }
+        if !can_setid() {
+            eprintln!("skipping test_forwarded_supplementary_groups_grant_access: needs CAP_SETUID and CAP_SETGID");
+            return;
+        }
+        let (fs, source) = prepare_fs_for_other_callers();
+        let path = source.as_path().join("group-file");
+        std::fs::write(&path, b"data").unwrap();
+        std::os::unix::fs::chown(&path, Some(0), Some(12345)).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o040)).unwrap();
+        // The transport forwarded the caller's groups: none.
+        let other = Context {
+            uid: 65534,
+            gid: 65534,
+            pid: 1,
+            supplementary_groups: Some(Vec::new()),
+            ..Default::default()
+        };
+        // On a thread of its own whose groups include the file's group: an empty forwarded
+        // list must not leave the server's groups in place.
+        std::thread::spawn(move || {
+            let server_groups: [libc::gid_t; 1] = [12345];
+            let ret = unsafe { libc::syscall(libc::SYS_setgroups, 1usize, server_groups.as_ptr()) };
+            assert_eq!(ret, 0, "setgroups: {}", io::Error::last_os_error());
+            let file = fs
+                .lookup(&other, ROOT_ID, &CString::new("group-file").unwrap())
+                .unwrap();
+
+            // Only a member of the file's group may read it.
+            assert_eq!(
+                fs.open(&other, file.inode, libc::O_RDONLY as u32, 0)
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(libc::EACCES)
+            );
+            let member = Context {
+                supplementary_groups: Some(vec![12346, 12345]),
+                ..other.clone()
+            };
+            let (handle, _, _) = fs
+                .open(&member, file.inode, libc::O_RDONLY as u32, 0)
+                .unwrap();
+            fs.release(&member, file.inode, 0, handle.unwrap(), false, false, None)
+                .unwrap();
+
+            // The thread has its own groups back.
+            assert_eq!(current_groups(), server_groups.to_vec());
+        })
+        .join()
+        .unwrap();
+        drop(source);
     }
 
     #[test]

@@ -30,6 +30,12 @@ pub(crate) fn set_creds(
     Ok(unsafe { (libc::geteuid(), libc::getegid()) })
 }
 
+/// Adopt the caller in `ctx` for the duration of the caller's scope: as `set_creds()`,
+/// a no-op on macOS, which also ignores the forwarded supplementary groups.
+pub(crate) fn set_creds_from_context(ctx: &Context) -> io::Result<(libc::uid_t, libc::gid_t)> {
+    set_creds(ctx.uid, ctx.gid)
+}
+
 /// The caller in `ctx` for a request whose permission check the file system repeats: as
 /// `set_creds()`, a no-op on macOS.
 pub(crate) fn set_checking_creds(ctx: &Context) -> io::Result<(libc::uid_t, libc::gid_t)> {

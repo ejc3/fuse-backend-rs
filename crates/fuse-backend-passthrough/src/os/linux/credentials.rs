@@ -28,22 +28,113 @@ use log::{debug, error};
 /// that need to serve multiple users concurrently in different threads.
 ///
 /// See: https://man7.org/linux/man-pages/man2/setfsuid.2.html
+///
+/// # Supplementary Groups
+///
+/// FUSE protocol only passes uid and primary gid in requests, not supplementary groups.
+/// The caller must forward supplementary groups via the Context struct. We adopt them
+/// using setgroups() raw syscall for per-thread credential switching.
 #[derive(Debug)]
 pub(crate) struct ScopedCreds {
     original_fsuid: libc::uid_t,
     original_fsgid: libc::gid_t,
+    /// The thread's supplementary groups before the switch, when it replaced them.
+    original_groups: Option<Vec<libc::gid_t>>,
+}
+
+/// Thread-local setgroups using raw syscall.
+///
+/// IMPORTANT: We use the raw SYS_setgroups syscall instead of libc::setgroups()
+/// because glibc's NPTL wrapper signals ALL threads to change credentials for
+/// POSIX compliance. The raw kernel syscall is per-thread, which is what we need
+/// for a multi-threaded FUSE server where each thread handles different users.
+///
+/// See: https://man7.org/linux/man-pages/man7/nptl.7.html
+/// See: https://github.com/rfjakob/gocryptfs (uses same approach)
+unsafe fn setgroups_thread(groups: &[libc::gid_t]) -> libc::c_long {
+    libc::syscall(
+        libc::SYS_setgroups,
+        groups.len() as libc::size_t,
+        groups.as_ptr(),
+    )
+}
+
+/// Thread-local getgroups using raw syscall.
+///
+/// Like setgroups_thread, this uses the raw syscall to get per-thread groups.
+unsafe fn getgroups_thread(size: libc::c_int, list: *mut libc::gid_t) -> libc::c_long {
+    libc::syscall(libc::SYS_getgroups, size, list)
+}
+
+/// Get current supplementary groups for this thread
+fn get_current_groups() -> io::Result<Vec<libc::gid_t>> {
+    // First call with size 0 to get the actual count
+    let count = unsafe { getgroups_thread(0, std::ptr::null_mut()) };
+    if count < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut groups = vec![0 as libc::gid_t; count as usize];
+    let actual = unsafe { getgroups_thread(count as libc::c_int, groups.as_mut_ptr()) };
+    if actual < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    groups.truncate(actual as usize);
+    Ok(groups)
 }
 
 impl ScopedCreds {
-    /// Switch filesystem credentials to the given uid/gid.
+    /// Switch filesystem credentials to the given uid/gid/groups.
     /// Returns None if both uid and gid are 0 (already root).
-    fn new(uid: libc::uid_t, gid: libc::gid_t) -> io::Result<Option<ScopedCreds>> {
+    ///
+    /// The `supplementary_groups` parameter allows passing supplementary groups
+    /// to adopt for the duration of the filesystem operation.
+    fn new(
+        uid: libc::uid_t,
+        gid: libc::gid_t,
+        supplementary_groups: Option<&[libc::gid_t]>,
+    ) -> io::Result<Option<ScopedCreds>> {
         debug!("set_creds: switching to uid={} gid={}", uid, gid);
         if uid == 0 && gid == 0 {
             // Nothing to do since we are already uid/gid 0.
             debug!("set_creds: uid=0 gid=0, nothing to do");
             return Ok(None);
         }
+
+        // Adopt the forwarded supplementary groups, an empty list included: the caller is in
+        // no other group, and keeping the server's own groups would grant their access.
+        // Without a list the thread's groups are left alone (ScopedSuppGroups adopts
+        // supp_gid for create-family requests).
+        debug!("set_creds: supplementary_groups={:?}", supplementary_groups);
+
+        // Set supplementary groups first (before dropping privileges)
+        // Use raw syscall for per-thread behavior (not glibc's process-wide wrapper)
+        let mut original_groups = None;
+        if let Some(caller_groups) = supplementary_groups {
+            // Get current groups before we change anything
+            let groups = get_current_groups().unwrap_or_default();
+            debug!("set_creds: original_groups={:?}", groups);
+            let ret = unsafe { setgroups_thread(caller_groups) };
+            if ret < 0 {
+                let err = io::Error::last_os_error();
+                debug!("set_creds: setgroups({:?}) failed: {}", caller_groups, err);
+                // Don't fail - continue without supplementary groups
+                // This can happen if we don't have CAP_SETGID
+            } else {
+                debug!("set_creds: setgroups({:?}) succeeded", caller_groups);
+                original_groups = Some(groups);
+            }
+        }
+        let restore_groups = |original_groups: &Option<Vec<libc::gid_t>>| {
+            if let Some(groups) = original_groups {
+                unsafe { setgroups_thread(groups) };
+            }
+        };
 
         // setfsuid/setfsgid return the PREVIOUS value, not an error code.
         // To detect errors, we call twice: first to set, then to verify.
@@ -58,7 +149,8 @@ impl ScopedCreds {
             gid, original_fsgid, verify_gid
         );
         if verify_gid != gid {
-            // Restore and return error
+            // Restore groups and return error
+            restore_groups(&original_groups);
             unsafe { libc::setfsgid(original_fsgid) };
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -75,7 +167,8 @@ impl ScopedCreds {
             uid, original_fsuid, verify_uid
         );
         if verify_uid != uid {
-            // Restore both and return error
+            // Restore all and return error
+            restore_groups(&original_groups);
             unsafe { libc::setfsgid(original_fsgid) };
             unsafe { libc::setfsuid(original_fsuid) };
             return Err(io::Error::new(
@@ -91,22 +184,39 @@ impl ScopedCreds {
         Ok(Some(ScopedCreds {
             original_fsuid,
             original_fsgid,
+            original_groups,
         }))
     }
 }
 
 impl Drop for ScopedCreds {
     fn drop(&mut self) {
-        // Restore original credentials (order doesn't matter for restore)
+        // Restore original credentials (order: uid first, then gid, then groups)
+        // Restore uid first so we have privileges to restore groups
         unsafe { libc::setfsuid(self.original_fsuid) };
         unsafe { libc::setfsgid(self.original_fsgid) };
+        // Restore supplementary groups using raw syscall for per-thread behavior
+        if let Some(groups) = &self.original_groups {
+            unsafe { setgroups_thread(groups) };
+        }
     }
 }
 
-/// Switch the calling thread's filesystem credentials to `(uid, gid)` until the
-/// returned guard is dropped.
-pub(crate) fn set_creds(uid: libc::uid_t, gid: libc::gid_t) -> io::Result<Option<ScopedCreds>> {
-    ScopedCreds::new(uid, gid)
+/// Switch the calling thread's filesystem credentials to the caller in `ctx` until the
+/// returned guard is dropped. Uses `ctx.supplementary_groups` when the transport
+/// forwarded them, together with `ctx.supp_gid` (which `ScopedSuppGroups` adopts on its
+/// own when no list is forwarded).
+pub(crate) fn set_creds_from_context(ctx: &Context) -> io::Result<Option<ScopedCreds>> {
+    let groups = ctx.supplementary_groups.as_ref().map(|groups| {
+        let mut groups = groups.clone();
+        if let Some(gid) = ctx.supp_gid {
+            if !groups.contains(&gid) {
+                groups.push(gid);
+            }
+        }
+        groups
+    });
+    ScopedCreds::new(ctx.uid, ctx.gid, groups.as_deref())
 }
 
 /// Switch to the caller in `ctx` for a request whose permission check the file system
@@ -122,7 +232,7 @@ pub(crate) fn set_checking_creds(ctx: &Context) -> io::Result<Option<ScopedCreds
     if ctx.supplementary_groups.is_none() {
         return Ok(None);
     }
-    set_creds(ctx.uid, ctx.gid)
+    set_creds_from_context(ctx)
 }
 
 /// RAII guard that temporarily adds a supplementary group to the current
