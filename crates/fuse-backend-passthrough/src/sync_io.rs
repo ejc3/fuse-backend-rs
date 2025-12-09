@@ -3390,6 +3390,27 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::EBADF));
     }
+
+    #[test]
+    fn test_lseek_signed_negative_offset() {
+        let (fs, source) = prepare_fs_tmpdir();
+        let ctx = prepare_context();
+
+        let path = source.as_path().join("seek.txt");
+        std::fs::write(&path, b"abcdef").unwrap();
+
+        let name = CString::new("seek.txt").unwrap();
+        let entry = fs.lookup(&ctx, ROOT_ID, &name).unwrap();
+        let (handle, _, _) = fs
+            .open(&ctx, entry.inode, libc::O_RDONLY as u32, 0)
+            .unwrap();
+        let handle = handle.expect("expected handle");
+
+        let offset = fs
+            .lseek_signed(&ctx, entry.inode, handle, -2, libc::SEEK_END as u32)
+            .unwrap();
+        assert_eq!(offset, 4);
+    }
 }
 
 #[cfg(test)]
