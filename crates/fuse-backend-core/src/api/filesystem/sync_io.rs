@@ -910,6 +910,32 @@ pub trait FileSystem {
         Err(io::Error::from_raw_os_error(libc::ENOSYS))
     }
 
+    /// Remap file ranges (FICLONE/FICLONERANGE) for copy-on-write filesystems.
+    ///
+    /// This is the server-side implementation of the FUSE_REMAP_FILE_RANGE opcode,
+    /// which enables FICLONE and FICLONERANGE ioctls through FUSE. On btrfs and
+    /// other CoW filesystems, this creates reflinks - instant copies that share
+    /// the same physical storage until modified. The server here does not dispatch
+    /// the opcode, which upstream Linux does not define; a transport that carries
+    /// it calls this method.
+    ///
+    /// Returns the number of bytes remapped.
+    #[allow(clippy::too_many_arguments)]
+    fn remap_file_range(
+        &self,
+        ctx: &Context,
+        inode_in: Self::Inode,
+        handle_in: Self::Handle,
+        offset_in: u64,
+        inode_out: Self::Inode,
+        handle_out: Self::Handle,
+        offset_out: u64,
+        len: u64,
+        flags: u32,
+    ) -> io::Result<usize> {
+        Err(io::Error::from_raw_os_error(libc::ENOSYS))
+    }
+
     /// Query file lock status
     fn getlk(
         &self,
@@ -1435,6 +1461,24 @@ impl<FS: FileSystem> FileSystem for Arc<FS> {
     ) -> io::Result<u32> {
         self.deref().copy_file_range(
             ctx, inode_in, fh_in, offset_in, inode_out, fh_out, offset_out, len, flags,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn remap_file_range(
+        &self,
+        ctx: &Context,
+        inode_in: Self::Inode,
+        handle_in: Self::Handle,
+        offset_in: u64,
+        inode_out: Self::Inode,
+        handle_out: Self::Handle,
+        offset_out: u64,
+        len: u64,
+        flags: u32,
+    ) -> io::Result<usize> {
+        self.deref().remap_file_range(
+            ctx, inode_in, handle_in, offset_in, inode_out, handle_out, offset_out, len, flags,
         )
     }
 
