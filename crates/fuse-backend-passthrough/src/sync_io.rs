@@ -1920,6 +1920,83 @@ impl<S: BitmapSlice + Send + Sync> FileSystem for PassthroughFs<S> {
         )?;
         Ok(copied as u32)
     }
+
+    #[cfg(target_os = "linux")]
+    fn remap_file_range(
+        &self,
+        _ctx: &Context,
+        inode_in: Inode,
+        handle_in: Handle,
+        offset_in: u64,
+        inode_out: Inode,
+        handle_out: Handle,
+        offset_out: u64,
+        len: u64,
+        flags: u32,
+    ) -> io::Result<usize> {
+        debug!(
+            "remap_file_range: ino_in={} fh_in={} ino_out={} fh_out={} len={} flags={}",
+            inode_in, handle_in, inode_out, handle_out, len, flags
+        );
+
+        // Keep the Arc<HandleData> in scope, otherwise the fds may get invalid. Like
+        // copy_file_range(), no handle lock is taken: the ioctls carry explicit offsets and
+        // neither read nor move the files' positions.
+        let data_in = self.handle_map.get(handle_in, inode_in)?;
+        let data_out = self.handle_map.get(handle_out, inode_out)?;
+        let fd_in = data_in.get_file().as_raw_fd();
+        let fd_out = data_out.get_file().as_raw_fd();
+
+        // FICLONE = _IOW('9', 1, int) = 0x40049409
+        // FICLONERANGE = _IOW('9', 13, struct file_clone_range) = 0x4020940d
+        // `libc::Ioctl` is the request type of `ioctl()`, which differs between targets
+        // (c_ulong on glibc, c_int on musl).
+        const FICLONE: libc::Ioctl = 0x40049409;
+        const FICLONERANGE: libc::Ioctl = 0x4020940d;
+
+        // struct file_clone_range from <linux/fs.h>
+        #[repr(C)]
+        struct FileCloneRange {
+            src_fd: i64,
+            src_offset: u64,
+            src_length: u64,
+            dest_offset: u64,
+        }
+
+        let result = if len == 0 && offset_in == 0 && offset_out == 0 && flags == 0 {
+            // Whole-file clone (FICLONE)
+            debug!("remap_file_range: using FICLONE ioctl");
+            unsafe { libc::ioctl(fd_out, FICLONE, fd_in) }
+        } else {
+            // Partial clone (FICLONERANGE)
+            let range = FileCloneRange {
+                src_fd: fd_in as i64,
+                src_offset: offset_in,
+                src_length: len,
+                dest_offset: offset_out,
+            };
+            debug!("remap_file_range: using FICLONERANGE ioctl");
+            unsafe { libc::ioctl(fd_out, FICLONERANGE, &range as *const FileCloneRange) }
+        };
+
+        if result < 0 {
+            let err = io::Error::last_os_error();
+            debug!("remap_file_range: ioctl failed: {:?}", err);
+            Err(err)
+        } else {
+            // For whole-file clone (len=0), get actual size from source file: the kernel
+            // reads the result as the number of bytes remapped, and 0 means none.
+            let cloned_len = if len == 0 {
+                fsops::stat_fd(data_in.get_file(), None)
+                    .map(|st| st.st_size as usize)
+                    .unwrap_or(0)
+            } else {
+                len as usize
+            };
+            debug!("remap_file_range: success, cloned {} bytes", cloned_len);
+            Ok(cloned_len)
+        }
+    }
 }
 
 // The fixtures exercise Linux-only paths: real `getdents64` walks, `O_DIRECT`
@@ -3471,6 +3548,223 @@ mod tests {
             .lseek_signed(&ctx, entry.inode, handle, -2, libc::SEEK_END as u32)
             .unwrap();
         assert_eq!(offset, 4);
+    }
+
+    /// Run `f` on a thread of its own and fail when it has not returned within `limit`: a
+    /// request that deadlocks on a handle lock never returns.
+    fn returns_within<T: Send + 'static>(
+        limit: Duration,
+        what: &str,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(limit)
+            .unwrap_or_else(|_| panic!("{} did not return within {:?}", what, limit))
+    }
+
+    /// Open `name` (with `data`) for reading and writing and return its inode and a handle.
+    fn open_rw(
+        fs: &PassthroughFs<()>,
+        source: &TempDir,
+        name: &str,
+        data: &[u8],
+    ) -> (Inode, Handle) {
+        let ctx = prepare_context();
+        std::fs::write(source.as_path().join(name), data).unwrap();
+        let entry = fs
+            .lookup(&ctx, ROOT_ID, &CString::new(name).unwrap())
+            .unwrap();
+        let (handle, _, _) = fs.open(&ctx, entry.inode, libc::O_RDWR as u32, 0).unwrap();
+        (entry.inode, handle.expect("a handle"))
+    }
+
+    /// copy_file_range and remap_file_range with one handle for both ends (a copy within
+    /// one open file) return. The fork's versions took that handle's lock twice and waited
+    /// forever.
+    #[test]
+    fn test_copy_and_remap_within_one_handle_return() {
+        let (fs, source) = prepare_fs_tmpdir();
+        let (inode, handle) = open_rw(&fs, &source, "one.txt", b"0123456789abcdef");
+        let fs = Arc::new(fs);
+
+        let copy_fs = fs.clone();
+        let copied = returns_within(
+            Duration::from_secs(10),
+            "copy_file_range within one handle",
+            move || {
+                copy_fs.copy_file_range(
+                    &prepare_context(),
+                    inode,
+                    handle,
+                    0,
+                    inode,
+                    handle,
+                    16,
+                    4,
+                    0,
+                )
+            },
+        );
+        assert_eq!(copied.unwrap(), 4);
+        assert_eq!(
+            std::fs::read(source.as_path().join("one.txt")).unwrap(),
+            b"0123456789abcdef0123"
+        );
+
+        // The clone itself may be refused by the filesystem under the temporary directory;
+        // the request must return either way.
+        let remap_fs = fs.clone();
+        let _ = returns_within(
+            Duration::from_secs(10),
+            "remap_file_range within one handle",
+            move || {
+                remap_fs.remap_file_range(
+                    &prepare_context(),
+                    inode,
+                    handle,
+                    0,
+                    inode,
+                    handle,
+                    4096,
+                    4096,
+                    0,
+                )
+            },
+        );
+    }
+
+    /// Two copies over the same two handles in opposite directions, run together many times,
+    /// all return. The fork's versions locked the handle read first and then the one
+    /// written, so each could hold one lock and wait for the other.
+    #[test]
+    fn test_copies_in_opposite_directions_return() {
+        let (fs, source) = prepare_fs_tmpdir();
+        let (a, ha) = open_rw(&fs, &source, "a.txt", b"aaaaaaaa");
+        let (b, hb) = open_rw(&fs, &source, "b.txt", b"bbbbbbbb");
+        let fs = Arc::new(fs);
+        returns_within(
+            Duration::from_secs(60),
+            "copies in opposite directions",
+            move || {
+                let threads: Vec<_> = vec![(a, ha, b, hb), (b, hb, a, ha)]
+                    .into_iter()
+                    .map(|(from, from_handle, to, to_handle)| {
+                        let fs = fs.clone();
+                        std::thread::spawn(move || {
+                            let ctx = prepare_context();
+                            for _ in 0..20_000 {
+                                fs.copy_file_range(
+                                    &ctx,
+                                    from,
+                                    from_handle,
+                                    0,
+                                    to,
+                                    to_handle,
+                                    0,
+                                    8,
+                                    0,
+                                )
+                                .unwrap();
+                            }
+                        })
+                    })
+                    .collect();
+                for thread in threads {
+                    thread.join().unwrap();
+                }
+            },
+        );
+    }
+
+    /// Test that Arc<PassthroughFs> properly delegates all FileSystem methods.
+    ///
+    /// This catches a subtle bug where the `impl<FS: FileSystem> FileSystem for Arc<FS>`
+    /// blanket implementation might forget to delegate a method, causing it to use
+    /// the default trait implementation (which returns ENOSYS) instead.
+    #[test]
+    fn test_arc_delegates_filesystem_methods() {
+        let (fs, source) = prepare_fs_tmpdir();
+        let arc_fs = Arc::new(fs);
+        let ctx = prepare_context();
+
+        // Create test files for copy/remap operations
+        let src_name = CString::new("arc_test_src.txt").unwrap();
+        let dst_name = CString::new("arc_test_dst.txt").unwrap();
+        let test_data = b"Arc delegation test data";
+
+        let args = CreateIn {
+            flags: libc::O_RDWR as u32,
+            mode: 0o644,
+            umask: 0,
+            fuse_flags: 0,
+        };
+
+        // Test basic operations through Arc - these should work, not return ENOSYS
+        let (src_entry, src_handle, _, _) = arc_fs.create(&ctx, ROOT_ID, &src_name, args).unwrap();
+        let src_handle = src_handle.unwrap();
+
+        // Write test data
+        let src_path = source.as_path().join("arc_test_src.txt");
+        std::fs::write(&src_path, test_data).unwrap();
+
+        let (dst_entry, dst_handle, _, _) = arc_fs.create(&ctx, ROOT_ID, &dst_name, args).unwrap();
+        let dst_handle = dst_handle.unwrap();
+
+        // Test copy_file_range through Arc - should NOT return ENOSYS
+        let result = arc_fs.copy_file_range(
+            &ctx,
+            src_entry.inode,
+            src_handle,
+            0,
+            dst_entry.inode,
+            dst_handle,
+            0,
+            test_data.len() as u64,
+            0,
+        );
+        // copy_file_range should succeed or fail with a real error, never ENOSYS
+        if let Err(e) = &result {
+            assert_ne!(
+                e.raw_os_error(),
+                Some(libc::ENOSYS),
+                "Arc<FS> must delegate copy_file_range, not use default ENOSYS impl"
+            );
+        }
+
+        // Test remap_file_range through Arc - should NOT return ENOSYS
+        // On tmpfs this will return EOPNOTSUPP or EINVAL (no reflink support),
+        // but it should NEVER return ENOSYS (which would mean missing delegation)
+        let result = arc_fs.remap_file_range(
+            &ctx,
+            src_entry.inode,
+            src_handle,
+            0,
+            dst_entry.inode,
+            dst_handle,
+            0,
+            0, // len=0 means whole file
+            0,
+        );
+        if let Err(e) = &result {
+            assert_ne!(
+                e.raw_os_error(),
+                Some(libc::ENOSYS),
+                "Arc<FS> must delegate remap_file_range, not use default ENOSYS impl. \
+                 Got ENOSYS which means the Arc<FS> blanket impl is missing this method."
+            );
+            // Expected: EOPNOTSUPP (95) or EINVAL (22) on tmpfs
+        }
+
+        // Cleanup
+        arc_fs
+            .release(&ctx, src_entry.inode, 0, src_handle, true, true, None)
+            .unwrap();
+        arc_fs
+            .release(&ctx, dst_entry.inode, 0, dst_handle, true, true, None)
+            .unwrap();
     }
 }
 
