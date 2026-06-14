@@ -2484,6 +2484,31 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "linux")]
+    fn test_set_creds_without_setid_caps_runs_as_the_server() {
+        // On a thread of its own: capabilities are per thread, and dropping them must not
+        // reach the other tests.
+        std::thread::spawn(|| {
+            use caps::{CapSet, Capability};
+            for cap in [Capability::CAP_SETUID, Capability::CAP_SETGID] {
+                caps::drop(None, CapSet::Effective, cap).unwrap();
+            }
+            let fsuid = thread_ids("Uid:")[3];
+            let fsgid = thread_ids("Gid:")[3];
+            let ctx = Context {
+                uid: 65534,
+                gid: 65533,
+                ..Default::default()
+            };
+            assert!(set_creds_from_context(&ctx).unwrap().is_none());
+            assert_eq!(thread_ids("Uid:")[3], fsuid);
+            assert_eq!(thread_ids("Gid:")[3], fsgid);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
     fn test_vfs_remaps_supp_gid_for_mkdir() {
         use std::os::unix::fs::PermissionsExt;
 

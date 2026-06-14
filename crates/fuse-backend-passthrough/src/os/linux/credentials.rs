@@ -106,6 +106,27 @@ impl ScopedCreds {
             return Ok(None);
         }
 
+        // Capability gate (rootless support): the per-request fs-credential switch below
+        // uses setfsuid/setfsgid, which only take effect with CAP_SETUID/CAP_SETGID. A
+        // server running as an unprivileged user has no caps, so setfsuid is a silent no-op
+        // and the verify-and-hard-fail below would return PermissionDenied for every
+        // request from another user. Skip the switch when we lack the caps: the op then
+        // runs as the server's own uid, and a mount that needs DAC enforcement uses
+        // default_permissions, so the client kernel checks the forwarded uid/gid before
+        // the request reaches us. A privileged server keeps the caps, so the switch and
+        // full POSIX enforcement are unchanged there.
+        let can_setid = caps::has_cap(None, caps::CapSet::Effective, caps::Capability::CAP_SETUID)
+            .unwrap_or(false)
+            && caps::has_cap(None, caps::CapSet::Effective, caps::Capability::CAP_SETGID)
+                .unwrap_or(false);
+        if !can_setid {
+            debug!(
+                "set_creds: lacking CAP_SETUID/CAP_SETGID, skipping fs-cred switch; \
+                 op runs as server uid"
+            );
+            return Ok(None);
+        }
+
         // Adopt the forwarded supplementary groups, an empty list included: the caller is in
         // no other group, and keeping the server's own groups would grant their access.
         // Without a list the thread's groups are left alone (ScopedSuppGroups adopts
