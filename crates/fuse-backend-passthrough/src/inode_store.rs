@@ -74,6 +74,12 @@ impl InodeStore {
         self.by_id.clear();
     }
 
+    /// Every inode's data in the store.
+    #[cfg(target_os = "linux")]
+    pub fn inode_data(&self) -> impl Iterator<Item = &Arc<InodeData>> {
+        self.data.values()
+    }
+
     pub fn get(&self, inode: &Inode) -> Option<&Arc<InodeData>> {
         self.data.get(inode)
     }
