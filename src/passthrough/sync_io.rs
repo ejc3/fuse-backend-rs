@@ -2050,7 +2050,11 @@ mod tests {
         }
 
         // Cleanup
-        arc_fs.release(&ctx, src_entry.inode, 0, src_handle, true, true, None).unwrap();
-        arc_fs.release(&ctx, dst_entry.inode, 0, dst_handle, true, true, None).unwrap();
+        arc_fs
+            .release(&ctx, src_entry.inode, 0, src_handle, true, true, None)
+            .unwrap();
+        arc_fs
+            .release(&ctx, dst_entry.inode, 0, dst_handle, true, true, None)
+            .unwrap();
     }
 }
