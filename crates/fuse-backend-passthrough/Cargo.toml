@@ -1,6 +1,6 @@
 [package]
 name = "fuse-backend-passthrough"
-version = "0.14.0"
+version = "0.14.0-fcvm.2"
 keywords = ["fuse", "passthrough", "filesystem"]
 categories = ["filesystem", "os::linux-apis", "os::macos-apis"]
 description = "A passthrough FUSE filesystem driver forwarding requests to the host filesystem"
@@ -18,7 +18,7 @@ readme = "README.md"
 documentation = "https://docs.rs/fuse-backend-passthrough"
 
 [dependencies]
-fuse-backend-core = { path = "../fuse-backend-core", version = "0.14.0" }
+fuse-backend-core = { path = "../fuse-backend-core", version = "=0.14.0-fcvm.2" }
 async-trait = { version = "0.1.42", optional = true }
 # The blocking thread pool offload hands `tokio::task::JoinHandle`s from
 # `Runtime::spawn_blocking()` to `join_blocking()`, which names the type.
@@ -35,7 +35,7 @@ caps = "0.5"
 [dev-dependencies]
 # The unit tests mount a `PassthroughFs` into a `Vfs` union to check option
 # propagation (e.g. `no_open`); `Vfs` now lives in the `fuse-backend-vfs` crate.
-fuse-backend-vfs = { path = "../fuse-backend-vfs", version = "0.14.0" }
+fuse-backend-vfs = { path = "../fuse-backend-vfs", version = "=0.14.0-fcvm.2" }
 
 [features]
 default = []
