@@ -1,6 +1,6 @@
 [package]
 name = "fuse-backend-overlayfs"
-version = "0.14.0"
+version = "0.14.0-fcvm.1"
 keywords = ["fuse", "overlayfs", "union-filesystem"]
 categories = ["filesystem", "os::linux-apis"]
 description = "An overlay FUSE filesystem driver stacking multiple read-only layers under a writable layer (Linux-only)"
@@ -18,14 +18,14 @@ readme = "README.md"
 documentation = "https://docs.rs/fuse-backend-overlayfs"
 
 [dependencies]
-fuse-backend-core = { path = "../fuse-backend-core", version = "0.14.0" }
+fuse-backend-core = { path = "../fuse-backend-core", version = "=0.14.0-fcvm.1" }
 libc = "0.2.68"
 log = "0.4.6"
 radix_trie = "0.2.1"
 vmm-sys-util = { workspace = true }
 
 [dev-dependencies]
-fuse-backend-passthrough = { path = "../fuse-backend-passthrough", version = "0.14.0" }
+fuse-backend-passthrough = { path = "../fuse-backend-passthrough", version = "=0.14.0-fcvm.1" }
 
 [features]
 default = []

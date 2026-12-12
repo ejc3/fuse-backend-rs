@@ -1,6 +1,6 @@
 [package]
 name = "fuse-backend-core"
-version = "0.14.0"
+version = "0.14.0-fcvm.1"
 keywords = ["fuse", "virtio", "virtio-fs"]
 categories = ["filesystem", "os::linux-apis"]
 description = "Core FUSE ABI, API, buffer and async-runtime layers for FUSE servers and virtio-fs devices"

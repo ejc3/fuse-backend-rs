@@ -1,6 +1,6 @@
 [package]
 name = "fuse-backend-vfs"
-version = "0.14.0"
+version = "0.14.0-fcvm.1"
 keywords = ["fuse", "vfs", "union-filesystem"]
 categories = ["filesystem", "os::linux-apis"]
 description = "A union FUSE filesystem multiplexer that mounts several backend filesystems under one inode namespace"
@@ -18,7 +18,7 @@ readme = "README.md"
 documentation = "https://docs.rs/fuse-backend-vfs"
 
 [dependencies]
-fuse-backend-core = { path = "../fuse-backend-core", version = "0.14.0" }
+fuse-backend-core = { path = "../fuse-backend-core", version = "=0.14.0-fcvm.1" }
 arc-swap = "1.5"
 libc = "0.2.68"
 log = "0.4.6"

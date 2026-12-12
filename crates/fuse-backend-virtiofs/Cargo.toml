@@ -1,6 +1,6 @@
 [package]
 name = "fuse-backend-virtiofs"
-version = "0.14.0"
+version = "0.14.0-fcvm.1"
 keywords = ["virtio", "virtio-fs", "vhost-user-fs"]
 categories = ["filesystem", "os::linux-apis"]
 description = "The virtio-fs transport for FUSE servers, carrying FUSE requests over virtio descriptor chains"
@@ -21,7 +21,7 @@ documentation = "https://docs.rs/fuse-backend-virtiofs"
 # `features = ["virtiofs"]` is not optional: this transport unconditionally
 # constructs the virtiofs-gated `buffer::Error` variants
 # (FindMemoryRegion/InvalidChain/GuestMemoryError).
-fuse-backend-core = { path = "../fuse-backend-core", version = "0.14.0", features = ["virtiofs"] }
+fuse-backend-core = { path = "../fuse-backend-core", version = "=0.14.0-fcvm.1", features = ["virtiofs"] }
 vm-memory = { workspace = true }
 virtio-queue = { workspace = true }
 
